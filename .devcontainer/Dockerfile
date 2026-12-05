@@ -91,6 +91,21 @@ RUN sh -c "$(wget -O- https://github.com/deluan/zsh-in-docker/releases/download/
   -a "export PROMPT_COMMAND='history -a' && export HISTFILE=/commandhistory/.bash_history" \
   -x
 
+# Install the Rust toolchain (via rustup) for building/auditing Rust targets
+ARG RUST_TOOLCHAIN=stable
+ENV RUSTUP_HOME=/home/node/.rustup
+ENV CARGO_HOME=/home/node/.cargo
+ENV PATH=/home/node/.cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+  sh -s -- -y --no-modify-path --profile minimal \
+  --default-toolchain "${RUST_TOOLCHAIN}" --component clippy,rustfmt && \
+  rustc --version && cargo --version
+
+# Install cargo-audit (RustSec advisory scanner)
+RUN cargo install --locked cargo-audit && \
+  rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git" && \
+  cargo audit --version
+
 # Install Claude
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
 
@@ -103,4 +118,8 @@ USER root
 RUN chmod +x /usr/local/bin/init-firewall.sh /usr/local/bin/setup-statusline.sh && \
   echo "node ALL=(root) NOPASSWD: /usr/local/bin/init-firewall.sh" > /etc/sudoers.d/node-firewall && \
   chmod 0440 /etc/sudoers.d/node-firewall
+# Debian's /etc/profile resets PATH for login shells (e.g. `bash -l`); restore
+# the cargo and npm-global bin dirs there too.
+RUN echo 'export PATH="/home/node/.cargo/bin:$PATH:/usr/local/share/npm-global/bin"' \
+  > /etc/profile.d/devcontainer-path.sh
 USER node

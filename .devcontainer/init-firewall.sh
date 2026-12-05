@@ -2,6 +2,29 @@
 set -euo pipefail  # Exit on error, undefined vars, and pipeline failures
 IFS=$'\n\t'       # Stricter word splitting
 
+# Fail closed: the default-DROP policies are only set near the end, so any
+# early exit (failed DNS lookup, GitHub meta fetch, etc.) would otherwise leave
+# the container with unrestricted network access. On any non-zero exit, force
+# the default policies to DROP so a failure blocks traffic instead.
+fail_closed() {
+    local status=$?
+    if [ "$status" -ne 0 ]; then
+        echo "ERROR: firewall setup failed (exit $status); setting default policies to DROP (fail closed)" >&2
+        iptables -P INPUT DROP || true
+        iptables -P FORWARD DROP || true
+        iptables -P OUTPUT DROP || true
+        if ip6tables -L -n >/dev/null 2>&1; then
+            ip6tables -P INPUT DROP || true
+            ip6tables -P FORWARD DROP || true
+            ip6tables -P OUTPUT DROP || true
+        fi
+    fi
+    exit "$status"
+}
+trap fail_closed EXIT
+
+warn() { echo "WARNING: $*" >&2; }
+
 # 1. Extract Docker DNS info BEFORE any flushing
 DOCKER_DNS_RULES=$(iptables-save -t nat | grep "127\.0\.0\.11" || true)
 
@@ -40,55 +63,64 @@ iptables -A OUTPUT -o lo -j ACCEPT
 # Create ipset with CIDR support
 ipset create allowed-domains hash:net
 
-# Fetch GitHub meta information and aggregate + add their IP ranges
+# Fetch GitHub meta information and aggregate + add their IP ranges.
+# Non-fatal: since a failed run now blocks everything, a GitHub outage or API
+# rate limit should only cost GitHub access, not all network access.
 echo "Fetching GitHub IP ranges..."
-gh_ranges=$(curl -s https://api.github.com/meta)
-if [ -z "$gh_ranges" ]; then
-    echo "ERROR: Failed to fetch GitHub IP ranges"
-    exit 1
+gh_ranges=$(curl -s --connect-timeout 10 --max-time 30 https://api.github.com/meta) || true
+if [ -n "$gh_ranges" ] && echo "$gh_ranges" | jq -e '.web and .api and .git' >/dev/null 2>&1; then
+    echo "Processing GitHub IPs..."
+    while read -r cidr; do
+        if [[ ! "$cidr" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+            warn "skipping invalid CIDR range from GitHub meta: $cidr"
+            continue
+        fi
+        echo "Adding GitHub range $cidr"
+        ipset add -exist allowed-domains "$cidr"
+    done < <(echo "$gh_ranges" | jq -r '(.web + .api + .git)[]' | aggregate -q)
+else
+    warn "could not fetch GitHub IP ranges; GitHub access will not work"
 fi
 
-if ! echo "$gh_ranges" | jq -e '.web and .api and .git' >/dev/null; then
-    echo "ERROR: GitHub API response missing required fields"
-    exit 1
-fi
-
-echo "Processing GitHub IPs..."
-while read -r cidr; do
-    if [[ ! "$cidr" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2}$ ]]; then
-        echo "ERROR: Invalid CIDR range from GitHub meta: $cidr"
-        exit 1
-    fi
-    echo "Adding GitHub range $cidr"
-    ipset add allowed-domains "$cidr"
-done < <(echo "$gh_ranges" | jq -r '(.web + .api + .git)[]' | aggregate -q)
-
-# Resolve and add other allowed domains
+# Resolve and add other allowed domains. A domain that fails to resolve (dead
+# domain, DNS timeout) is skipped with a warning rather than aborting, which
+# would now cut off every other domain too. Only give up if none resolve.
+resolved_any=0
 for domain in \
     "registry.npmjs.org" \
+    "index.crates.io" \
+    "static.crates.io" \
+    "static.rust-lang.org" \
     "api.anthropic.com" \
     "sentry.io" \
-    "statsig.anthropic.com" \
     "statsig.com" \
     "marketplace.visualstudio.com" \
     "vscode.blob.core.windows.net" \
     "update.code.visualstudio.com"; do
     echo "Resolving $domain..."
-    ips=$(dig +noall +answer A "$domain" | awk '$4 == "A" {print $5}')
+    # `|| true`: dig exits non-zero (9) on a timeout, which set -e would
+    # otherwise turn into a fatal error.
+    ips=$(dig +noall +answer +time=3 +tries=2 A "$domain" | awk '$4 == "A" {print $5}') || true
     if [ -z "$ips" ]; then
-        echo "ERROR: Failed to resolve $domain"
-        exit 1
+        warn "failed to resolve $domain; skipping it"
+        continue
     fi
-    
+
     while read -r ip; do
         if [[ ! "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-            echo "ERROR: Invalid IP from DNS for $domain: $ip"
-            exit 1
+            warn "skipping invalid IP from DNS for $domain: $ip"
+            continue
         fi
         echo "Adding $ip for $domain"
-        ipset add allowed-domains "$ip"
+        ipset add -exist allowed-domains "$ip"
+        resolved_any=1
     done < <(echo "$ips")
 done
+
+if [ "$resolved_any" -ne 1 ]; then
+    echo "ERROR: no allowlisted domain resolved"
+    exit 1
+fi
 
 # Get host IP from default route
 HOST_IP=$(ip route | grep default | cut -d" " -f3)
@@ -119,6 +151,23 @@ iptables -A OUTPUT -m set --match-set allowed-domains dst -j ACCEPT
 # Explicitly REJECT all other outbound traffic for immediate feedback
 iptables -A OUTPUT -j REJECT --reject-with icmp-admin-prohibited
 
+# The rules above are IPv4-only, so they'd be bypassed entirely if the
+# container had IPv6. Docker usually doesn't give it IPv6, but block it anyway
+# (except loopback) rather than depend on that.
+if ip6tables -L -n >/dev/null 2>&1; then
+    ip6tables -F
+    ip6tables -X
+    ip6tables -A INPUT -i lo -j ACCEPT
+    ip6tables -A OUTPUT -o lo -j ACCEPT
+    ip6tables -P INPUT DROP
+    ip6tables -P FORWARD DROP
+    ip6tables -P OUTPUT DROP
+    ip6tables -A OUTPUT -j REJECT --reject-with icmp6-adm-prohibited
+    echo "IPv6 traffic blocked"
+else
+    warn "ip6tables unavailable; IPv6 traffic is not filtered"
+fi
+
 echo "Firewall configuration complete"
 echo "Verifying firewall rules..."
 if curl --connect-timeout 5 https://example.com >/dev/null 2>&1; then
@@ -128,10 +177,10 @@ else
     echo "Firewall verification passed - unable to reach https://example.com as expected"
 fi
 
-# Verify GitHub API access
+# Verify GitHub API access. A warning, not a failure: GitHub ranges are
+# optional (see above), and the firewall is already in force at this point.
 if ! curl --connect-timeout 5 https://api.github.com/zen >/dev/null 2>&1; then
-    echo "ERROR: Firewall verification failed - unable to reach https://api.github.com"
-    exit 1
+    warn "unable to reach https://api.github.com; GitHub access will not work"
 else
     echo "Firewall verification passed - able to reach https://api.github.com as expected"
 fi
