@@ -22,6 +22,12 @@ fail_closed() {
     exit "$status"
 }
 trap fail_closed EXIT
+# If a signal kills the script, bash still runs the EXIT trap but with $? = 0,
+# so fail_closed would treat it as success. Exit with the conventional
+# 128+signal status instead so a killed run also fails closed.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 warn() { echo "WARNING: $*" >&2; }
 
@@ -63,11 +69,29 @@ iptables -A OUTPUT -o lo -j ACCEPT
 # Create ipset with CIDR support
 ipset create allowed-domains hash:net
 
+# Allow established connections and the allowlist set now, not after the
+# policies flip. Flushing rules doesn't reset policies, so when the script is
+# rerun in a running container the previous run's DROP policies are already in
+# force; these rules let traffic to each allowlisted IP through as soon as it's
+# added below. (On a fresh container the policies are still ACCEPT here, so
+# this changes nothing; it only reorders ACCEPT rules ahead of the REJECT.)
+iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+iptables -A OUTPUT -m set --match-set allowed-domains dst -j ACCEPT
+
 # Fetch GitHub meta information and aggregate + add their IP ranges.
 # Non-fatal: since a failed run now blocks everything, a GitHub outage or API
 # rate limit should only cost GitHub access, not all network access.
+# On a rerun the fetch itself would be blocked, so first allow api.github.com's
+# address, and pin curl to that address: its own lookup may return another one.
 echo "Fetching GitHub IP ranges..."
-gh_ranges=$(curl -s --connect-timeout 10 --max-time 30 https://api.github.com/meta) || true
+gh_ranges=""
+gh_api_ip=$(dig +noall +answer +time=3 +tries=2 A api.github.com | awk '$4 == "A" {print $5}' | head -n 1) || true
+if [[ "$gh_api_ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+    ipset add -exist allowed-domains "$gh_api_ip"
+    gh_ranges=$(curl -s --connect-timeout 10 --max-time 30 \
+        --resolve "api.github.com:443:$gh_api_ip" https://api.github.com/meta) || true
+fi
 if [ -n "$gh_ranges" ] && echo "$gh_ranges" | jq -e '.web and .api and .git' >/dev/null 2>&1; then
     echo "Processing GitHub IPs..."
     while read -r cidr; do
@@ -141,12 +165,7 @@ iptables -P INPUT DROP
 iptables -P FORWARD DROP
 iptables -P OUTPUT DROP
 
-# First allow established connections for already approved traffic
-iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-
-# Then allow only specific outbound traffic to allowed domains
-iptables -A OUTPUT -m set --match-set allowed-domains dst -j ACCEPT
+# (The ESTABLISHED and allowlist-set ACCEPT rules were added above.)
 
 # Explicitly REJECT all other outbound traffic for immediate feedback
 iptables -A OUTPUT -j REJECT --reject-with icmp-admin-prohibited
